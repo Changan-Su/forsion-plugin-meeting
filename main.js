@@ -853,7 +853,7 @@ const recState = {
   path: '', meeting: null, startedAt: 0, segStartAt: 0,
   segIndex: 0, doneSegs: 0, failedSegs: 0, pending: 0,
   stream: null, recorder: null, audioCtx: null, analyser: null,
-  rotateTimer: null, tickTimer: null, error: '', saveState: 'idle', saveSeq: 0,
+  rotateTimer: null, tickTimer: null, error: '', saveState: 'idle', saveSeq: 0, saveChain: Promise.resolve(), finalizing: false,
 }
 function resetRecState() {
   clearTimeout(recState.rotateTimer)
@@ -863,7 +863,7 @@ function resetRecState() {
     path: '', meeting: null, startedAt: 0, segStartAt: 0,
     segIndex: 0, doneSegs: 0, failedSegs: 0, pending: 0,
     stream: null, recorder: null, audioCtx: null, analyser: null,
-    rotateTimer: null, tickTimer: null, error: '', saveState: 'idle', saveSeq: 0,
+    rotateTimer: null, tickTimer: null, error: '', saveState: 'idle', saveSeq: 0, saveChain: Promise.resolve(), finalizing: false,
   })
 }
 function capability() {
@@ -881,18 +881,29 @@ async function writeRecDraft() {
   // finalized 后禁写:收尾终稿(mt_status: transcribed)落盘之后,迟到的草稿写会把状态倒回 recording
   if (!recState.path || !recState.meeting || recState.finalized) return
   const seq = ++recState.saveSeq
+  const path = recState.path
+  const snapshot = serializeMeeting(recState.meeting)
   recState.saveState = 'saving'
   bus.emit({ type: 'save' })
-  try {
-    await ctx.app.writeFile(recState.path, serializeMeeting(recState.meeting))
-    if (seq === recState.saveSeq && !recState.finalized) recState.saveState = 'saved'
-  } catch (e) {
-    if (seq === recState.saveSeq) {
-      recState.saveState = 'error'
-      recState.error = t('errSaveFailed', { err: (e && e.message) || e })
+  const save = async () => {
+    if (recState.finalized || recState.path !== path) return
+    try {
+      await ctx.app.writeFile(path, snapshot)
+      if (seq === recState.saveSeq && !recState.finalized) recState.saveState = 'saved'
+    } catch (e) {
+      if (seq === recState.saveSeq) {
+        recState.saveState = 'error'
+        recState.error = t('errSaveFailed', { err: (e && e.message) || e })
+      }
     }
+    bus.emit({ type: 'save' })
   }
-  bus.emit({ type: 'save' })
+  // All draft snapshots share one chain. The in-memory meeting may advance while a
+  // write is in flight, so letting writes race would allow an older snapshot to land
+  // after a newer one and silently lose the latest note or transcript segment.
+  const next = recState.saveChain.then(save, save)
+  recState.saveChain = next
+  await next
 }
 /** 状态栏文案单点:录音态 + 当前语言都从这里读(切语言时也重刷一次,不必等下一个秒表 tick)。 */
 function syncStatusBar() {
@@ -1079,7 +1090,13 @@ function releaseMedia() {
   if (ac && ac.close) { try { const p = ac.close(); if (p && p.catch) p.catch(() => {}) } catch { /* ignore */ } }
 }
 async function maybeFinalize() {
-  if (!recState.stopping || recState.finalized || recState.pending > 0) return
+  if (!recState.stopping || recState.finalized || recState.finalizing || recState.pending > 0) return
+  recState.finalizing = true
+  // A note can be added while the final ASR segment is flushing. Drain the draft
+  // queue before writing the terminal transcribed snapshot, so the final write can
+  // never be overtaken by an older autosave.
+  await recState.saveChain
+  if (!recState.stopping || recState.finalized || recState.pending > 0) { recState.finalizing = false; return }
   recState.finalized = true
   clearTimeout(recState.tickTimer)
   const meeting = recState.meeting, path = recState.path
@@ -1090,6 +1107,7 @@ async function maybeFinalize() {
       await upsertIndex(path, meeting)
     } catch { /* 打开时自愈 */ }
   }
+  recState.finalizing = false
   recState.stopping = false
   syncStatusBar()
   say(recState.failedSegs ? t('recDoneWithFails', { n: recState.failedSegs }) : t('recDone'), { level: recState.failedSegs ? 'warning' : 'success' })
@@ -1100,7 +1118,7 @@ async function maybeFinalize() {
  *  收尾窗口(stopping:剩余分段还在转写,可能长达数秒)照收——meeting 还活着,终稿会带上它。 */
 function addBullet(text) {
   const s = String(text || '').trim()
-  if (!s || !(recState.active || recState.stopping) || recState.finalized || !recState.meeting) return Promise.resolve(false)
+  if (!s || !(recState.active || recState.stopping) || recState.finalized || recState.finalizing || !recState.meeting) return Promise.resolve(false)
   const sec = Math.max(0, Math.round((Date.now() - recState.startedAt) / 1000))
   recState.meeting.bullets.push(`${fmtBullet(sec)} ${s}`)
   bus.emit({ type: 'rec' })
@@ -2042,7 +2060,7 @@ if (globalThis.__MEETING_TEST__) {
     setFmValue, replaceSection, toggleActionInText, parseMinutesBlock, applyMinutesToText, sectionLines, mergeActionLines,
     mergeSegments, insertTranscript, buildMinutesPrompt, inline, renderMarkdown, renderTranscript,
     onColorOf, readableOn, contrast, wavBase64,
-    capability, hooks, recState, startRecording, finishRecording, addBullet, bus,
+    capability, hooks, recState, startRecording, finishRecording, addBullet, writeRecDraft, bus,
     gen, generateMinutes, toggleAction, collectActions,
     readIndexFile, healIndex, upsertIndex, ensureWorkFolder, uniqueMeetingPath, getCfg,
   })

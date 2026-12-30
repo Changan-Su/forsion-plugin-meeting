@@ -372,6 +372,25 @@ A.ok(fin1.includes('mt_status: transcribed'), '状态机 recording→transcribed
 A.ok(JSON.parse(V.get('会议记录员/.meeting-index.json')).meetings.find((x) => x.path === path1).status === 'transcribed', '索引同步 transcribed')
 A.ok(notes.some((n) => String(n.m).includes('转写完成')), '完成通知')
 
+// ── 自动保存竞态:较新的快照必须在较旧写入完成后落盘,不能被迟到旧写覆盖 ──
+const racePath = '会议记录员/race.md'
+const raceWriteSaved = ctx.app.writeFile
+let raceCalls = 0, releaseRaceFirst
+const raceFirst = new Promise((resolve) => { releaseRaceFirst = resolve })
+ctx.app.writeFile = async (p, txt) => { raceCalls++; if (raceCalls === 1) await raceFirst; V.set(p, txt); writes.push(p) }
+T.recState.path = racePath; T.recState.finalized = false; T.recState.finalizing = false; T.recState.saveChain = Promise.resolve(); T.recState.saveSeq = 0
+T.recState.meeting = { title: '竞态会', dateIso: '2026-08-06T04:00:00.000Z', status: 'recording', attendees: '', fmExtra: [], bullets: ['第一条'], transcript: [], minutes: '', actions: [] }
+const staleSave = T.writeRecDraft()
+T.recState.meeting.bullets.push('第二条')
+const freshSave = T.writeRecDraft()
+await settle()
+A.equal(raceCalls, 1, '自动保存队列不会并发写两个快照')
+releaseRaceFirst()
+await staleSave; await freshSave
+A.ok(V.get(racePath).includes('第二条'), '较新的自动保存快照最终落盘')
+ctx.app.writeFile = raceWriteSaved
+T.recState.path = ''; T.recState.meeting = null; T.recState.finalized = true; T.recState.finalizing = false
+
 // ── 第二场(recState 重置回归)+ 段转写失败占位 ──
 asrQueue.push({ reject: 'ASR 挂了' })
 NOW = T0 + 3600000
