@@ -879,31 +879,37 @@ function capability() {
 }
 async function writeRecDraft() {
   // finalized 后禁写:收尾终稿(mt_status: transcribed)落盘之后,迟到的草稿写会把状态倒回 recording
-  if (!recState.path || !recState.meeting || recState.finalized) return
+  if (!recState.path || !recState.meeting || recState.finalized || recState.finalizing) return
   const seq = ++recState.saveSeq
   const path = recState.path
   const snapshot = serializeMeeting(recState.meeting)
   recState.saveState = 'saving'
   bus.emit({ type: 'save' })
+  await queueRecWrite(path, snapshot, { seq, final: false })
+}
+/**
+ * All recording snapshots, including the terminal transcribed snapshot, share one
+ * promise chain. The host write API is asynchronous and may complete out of order
+ * when called concurrently. Keeping the terminal write in this same queue means a
+ * late draft can never overwrite the final status after finishRecording returns.
+ */
+function queueRecWrite(path, snapshot, { seq = 0, final = false } = {}) {
   const save = async () => {
-    if (recState.finalized || recState.path !== path) return
+    if (recState.path !== path || (!final && (recState.finalized || recState.finalizing))) return
     try {
       await ctx.app.writeFile(path, snapshot)
-      if (seq === recState.saveSeq && !recState.finalized) recState.saveState = 'saved'
+      if (final || (seq === recState.saveSeq && !recState.finalized)) recState.saveState = 'saved'
     } catch (e) {
-      if (seq === recState.saveSeq) {
+      if (final || seq === recState.saveSeq) {
         recState.saveState = 'error'
         recState.error = t('errSaveFailed', { err: (e && e.message) || e })
       }
     }
     bus.emit({ type: 'save' })
   }
-  // All draft snapshots share one chain. The in-memory meeting may advance while a
-  // write is in flight, so letting writes race would allow an older snapshot to land
-  // after a newer one and silently lose the latest note or transcript segment.
   const next = recState.saveChain.then(save, save)
   recState.saveChain = next
-  await next
+  return next
 }
 /** 状态栏文案单点:录音态 + 当前语言都从这里读(切语言时也重刷一次,不必等下一个秒表 tick)。 */
 function syncStatusBar() {
@@ -1092,20 +1098,16 @@ function releaseMedia() {
 async function maybeFinalize() {
   if (!recState.stopping || recState.finalized || recState.finalizing || recState.pending > 0) return
   recState.finalizing = true
-  // A note can be added while the final ASR segment is flushing. Drain the draft
-  // queue before writing the terminal transcribed snapshot, so the final write can
-  // never be overtaken by an older autosave.
-  await recState.saveChain
-  if (!recState.stopping || recState.finalized || recState.pending > 0) { recState.finalizing = false; return }
   recState.finalized = true
   clearTimeout(recState.tickTimer)
   const meeting = recState.meeting, path = recState.path
   if (meeting) {
     meeting.status = 'transcribed'
-    try {
-      await ctx.app.writeFile(path, serializeMeeting(meeting))
-      await upsertIndex(path, meeting)
-    } catch { /* 打开时自愈 */ }
+    // Enqueue the terminal snapshot after every draft already requested. Drafts
+    // requested after this point are rejected by writeRecDraft/addBullet, so the
+    // final write is the last file write for this recording generation.
+    await queueRecWrite(path, serializeMeeting(meeting), { final: true })
+    try { await upsertIndex(path, meeting) } catch { /* 打开时自愈 */ }
   }
   recState.finalizing = false
   recState.stopping = false

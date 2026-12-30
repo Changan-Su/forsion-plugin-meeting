@@ -391,6 +391,36 @@ A.ok(V.get(racePath).includes('第二条'), '较新的自动保存快照最终�
 ctx.app.writeFile = raceWriteSaved
 T.recState.path = ''; T.recState.meeting = null; T.recState.finalized = true; T.recState.finalizing = false
 
+// ── 终稿写入也必须排在在途草稿之后,且收尾闸后拒绝迟到草稿 ──
+const finalRacePath = '会议记录员/final-race.md'
+const finalWriteSaved = ctx.app.writeFile
+let finalWriteCalls = 0, releaseFinalFirst
+const finalFirst = new Promise((resolve) => { releaseFinalFirst = resolve })
+ctx.app.writeFile = async (p, txt) => {
+  finalWriteCalls++
+  if (finalWriteCalls === 1) await finalFirst
+  V.set(p, txt); writes.push(p)
+}
+T.recState.path = finalRacePath
+T.recState.meeting = { title: '终稿竞态', dateIso: '2026-08-06T04:00:00.000Z', status: 'recording', attendees: '', fmExtra: [], bullets: ['旧快照'], transcript: [], minutes: '', actions: [] }
+T.recState.active = true; T.recState.stopping = false; T.recState.finalized = false; T.recState.finalizing = false
+T.recState.saveChain = Promise.resolve(); T.recState.saveSeq = 0; T.recState.pending = 0
+const blockedDraft = T.writeRecDraft()
+T.recState.meeting.bullets.push('终稿内容')
+const finishRace = T.finishRecording()
+await settle()
+A.equal(finalWriteCalls, 1, '终稿等待在途草稿,不与旧写并发')
+releaseFinalFirst()
+await blockedDraft; await finishRace; await settle()
+A.equal(finalWriteCalls, 2, '在途草稿完成后才写终稿')
+A.equal(T.recState.finalized, true, '终稿写完后收尾状态 finalized')
+A.ok(V.get(finalRacePath).includes('mt_status: transcribed'), '终稿状态不会被草稿覆盖')
+A.ok(V.get(finalRacePath).includes('终稿内容'), '终稿保留收尾前最新内容')
+const lateDraft = await T.writeRecDraft()
+A.equal(lateDraft, undefined, '收尾闸后迟到草稿不再入队')
+ctx.app.writeFile = finalWriteSaved
+T.recState.active = false; T.recState.stopping = false; T.recState.path = ''; T.recState.meeting = null
+
 // ── 第二场(recState 重置回归)+ 段转写失败占位 ──
 asrQueue.push({ reject: 'ASR 挂了' })
 NOW = T0 + 3600000
