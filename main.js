@@ -49,6 +49,10 @@ const MSG = {
     capJoin: '、',
     // 录音
     errSaveFailed: '落盘失败:{err}',
+    saveIdle: '等待保存',
+    saveSaving: '正在保存…',
+    saveSaved: '已保存',
+    saveError: '保存失败',
     warnBusy: '已有一场录音在进行中',
     errMicDenied: '麦克风权限被拒绝(打开 系统设置 › 隐私与安全 › 麦克风,允许本 App)',
     errMicNotFound: '没检测到麦克风设备',
@@ -178,6 +182,10 @@ const MSG = {
     capReason: 'This environment is missing: {miss}. Recording is unavailable; browsing past meetings and generating minutes still work.',
     capJoin: ', ',
     errSaveFailed: 'Save failed: {err}',
+    saveIdle: 'Waiting to save',
+    saveSaving: 'Saving…',
+    saveSaved: 'Saved',
+    saveError: 'Save failed',
     warnBusy: 'A recording is already running',
     errMicDenied: 'Microphone permission denied (allow this app under System Settings › Privacy & Security › Microphone)',
     errMicNotFound: 'No microphone detected',
@@ -845,7 +853,7 @@ const recState = {
   path: '', meeting: null, startedAt: 0, segStartAt: 0,
   segIndex: 0, doneSegs: 0, failedSegs: 0, pending: 0,
   stream: null, recorder: null, audioCtx: null, analyser: null,
-  rotateTimer: null, tickTimer: null, error: '',
+  rotateTimer: null, tickTimer: null, error: '', saveState: 'idle', saveSeq: 0,
 }
 function resetRecState() {
   clearTimeout(recState.rotateTimer)
@@ -855,7 +863,7 @@ function resetRecState() {
     path: '', meeting: null, startedAt: 0, segStartAt: 0,
     segIndex: 0, doneSegs: 0, failedSegs: 0, pending: 0,
     stream: null, recorder: null, audioCtx: null, analyser: null,
-    rotateTimer: null, tickTimer: null, error: '',
+    rotateTimer: null, tickTimer: null, error: '', saveState: 'idle', saveSeq: 0,
   })
 }
 function capability() {
@@ -872,8 +880,19 @@ function capability() {
 async function writeRecDraft() {
   // finalized 后禁写:收尾终稿(mt_status: transcribed)落盘之后,迟到的草稿写会把状态倒回 recording
   if (!recState.path || !recState.meeting || recState.finalized) return
-  try { await ctx.app.writeFile(recState.path, serializeMeeting(recState.meeting)) }
-  catch (e) { recState.error = t('errSaveFailed', { err: (e && e.message) || e }) }
+  const seq = ++recState.saveSeq
+  recState.saveState = 'saving'
+  bus.emit({ type: 'save' })
+  try {
+    await ctx.app.writeFile(recState.path, serializeMeeting(recState.meeting))
+    if (seq === recState.saveSeq && !recState.finalized) recState.saveState = 'saved'
+  } catch (e) {
+    if (seq === recState.saveSeq) {
+      recState.saveState = 'error'
+      recState.error = t('errSaveFailed', { err: (e && e.message) || e })
+    }
+  }
+  bus.emit({ type: 'save' })
 }
 /** 状态栏文案单点:录音态 + 当前语言都从这里读(切语言时也重刷一次,不必等下一个秒表 tick)。 */
 function syncStatusBar() {
@@ -1644,10 +1663,11 @@ function mountRecorder(el) {
     <button class="mt-btn stop" data-stop></button>
   </div>
   <div class="mt-body mt-recwrap">
-    <div class="mt-rec-top">
+     <div class="mt-rec-top">
       <div class="mt-timerbox"><span class="mt-dot"></span><span class="mt-timer" data-timer>00:00</span></div>
       <canvas class="mt-wave" data-wave width="560" height="56"></canvas>
       <div class="mt-muted" data-segs style="font-variant-numeric:tabular-nums"></div>
+       <div class="mt-muted" data-save-status role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="mt-err" data-recerr style="display:none;font-size:11px"></div>
     </div>
     <div class="mt-cols">
@@ -1696,6 +1716,7 @@ function mountRecorder(el) {
     else cv.style.display = 'none'
     updateRecClock()
     updateRecLive()
+    updateRecSaveStatus()
   }
   function recSegLabel() {
     const parts = [t('segNo', { n: recState.segIndex }), t('segDoneCount', { n: recState.doneSegs })]
@@ -1711,6 +1732,13 @@ function mountRecorder(el) {
     el.textContent = fmtBullet(sec)
     const segs = $('[data-segs]')
     if (segs) segs.textContent = recSegLabel()
+  }
+  function updateRecSaveStatus() {
+    const el = $('[data-save-status]')
+    if (!el) return
+    const state = recState.saveState || 'idle'
+    el.textContent = state === 'saving' ? t('saveSaving') : state === 'saved' ? t('saveSaved') : state === 'error' ? t('saveError') : t('saveIdle')
+    el.classList.toggle('mt-err', state === 'error')
   }
   function updateRecLive() {
     updateRecClock()
@@ -1877,6 +1905,10 @@ function mountRecorder(el) {
       // 否则整场录音期间历史列表/行动项总览/live card 全不可用(每 5 分钟被强制传送两次)。
       if (mode === 'rec') updateRecLive()
       else if (mode === 'idle') updateIdleClock()
+      return
+    }
+    if (e.type === 'save') {
+      if (mode === 'rec') updateRecSaveStatus()
       return
     }
     if (e.type === 'rec-done') {
